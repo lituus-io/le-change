@@ -5,9 +5,7 @@
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# Ignore unmaintained rustls-pemfile - it's a transitive dep from reqwest
-# and the unmaintained status is not a security issue
-ignore = ["RUSTSEC-2025-0134"]
+ignore = []
 
 [licenses]
 # Explicitly allow common open source licenses

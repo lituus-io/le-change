@@ -94,6 +94,13 @@ jobs:
 | `vanished_files` | Space-separated files added then removed within the PR history |
 | `vanished` | JSON array of `{path, last_seen_sha}` for vanished files |
 
+### Security
+
+- **Verified binary** — the action downloads the release binary over HTTPS and refuses to run it unless its SHA-256 matches the release's `checksums.sha256` (releases without published checksums, i.e. `v0.1.0`, are not runnable through the action).
+- **Token scope** — `token` is only exposed to the detection step, never to the download step. It is sent solely as an `Authorization` header to `GITHUB_API_URL`, which must be `https://` (plain HTTP is accepted for loopback only). le-change only issues read (`GET`) requests, so a read-only token is sufficient.
+- **No secrets in output** — the token is redacted from all `Debug`/error output.
+- Pin the action to a release tag or commit SHA (e.g. `lituus-io/le-change@v0.3.3`).
+
 ## CLI
 
 ```bash

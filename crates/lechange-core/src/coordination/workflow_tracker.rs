@@ -109,15 +109,28 @@ impl<'a> WorkflowTracker<'a> {
         HashMap<InternedString, Vec<u64>>,
     )> {
         // Query active workflows (any branch)
-        let queued = self
-            .api_client
-            .list_workflow_runs(owner, repo, "", Some("queued"), 100, 1, self.interner)
-            .await?;
-
-        let in_progress = self
-            .api_client
-            .list_workflow_runs(owner, repo, "", Some("in_progress"), 100, 1, self.interner)
-            .await?;
+        // The two status queries are independent: issue them concurrently
+        let (queued, in_progress) = futures_util::future::try_join(
+            self.api_client.list_workflow_runs(
+                owner,
+                repo,
+                "",
+                Some("queued"),
+                100,
+                1,
+                self.interner,
+            ),
+            self.api_client.list_workflow_runs(
+                owner,
+                repo,
+                "",
+                Some("in_progress"),
+                100,
+                1,
+                self.interner,
+            ),
+        )
+        .await?;
 
         let mut active_workflows = queued;
         active_workflows.extend(in_progress);
