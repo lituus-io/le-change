@@ -126,6 +126,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -141,6 +143,20 @@ jobs:
 
       - name: Run golden e2e harness
         run: tests/e2e/run.sh
+
+      # The binary built from this commit, run in the runner's real event
+      # context (default PR checkout: detached merge commit, no local head
+      # branch). Exit 0 = changes, 2 = no changes; anything else is a failure.
+      - name: Detect in live event context
+        run: |
+          cargo build -p lechange-cli --locked
+          set +e
+          target/debug/lechange detect --output-format json > detect.json
+          code=$?
+          set -e
+          echo "exit code: ${code}"
+          if [ "${code}" != "0" ] && [ "${code}" != "2" ]; then exit 1; fi
+          python3 -c 'import json; d=json.load(open("detect.json")); print(sorted(d))'
 
   # Runs action.yml itself (install + checksum verification + detect) on every
   # supported runner. `uses: ./` exercises this checkout's action script with
@@ -158,11 +174,15 @@ jobs:
         with:
           fetch-depth: 0
 
+      # `uses: ./` runs the latest *published* binary. Releases up to v0.3.2
+      # cannot resolve the PR head on a default checkout (fixed in 0.3.3), so
+      # the head SHA is passed explicitly; empty on push = default resolution.
       - name: Run action
         id: changes
         uses: ./
         with:
           files: '**'
+          sha: ${{ github.event.pull_request.head.sha }}
 
       - name: Verify outputs
         shell: bash
@@ -186,6 +206,7 @@ jobs:
         uses: ./
         with:
           files: '**'
+          sha: ${{ github.event.pull_request.head.sha }}
 
       # A release without published checksums must be refused, not executed.
       - name: Run action with unverifiable release

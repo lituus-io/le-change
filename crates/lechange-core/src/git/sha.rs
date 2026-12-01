@@ -78,12 +78,37 @@ impl ShaResolver {
         // 3. If PR context: Use PR head SHA from environment
         if let Ok(pr_head) = std::env::var("GITHUB_HEAD_REF") {
             if !pr_head.is_empty() {
-                return self.resolve_ref(&repo, &pr_head);
+                // a) A local branch of that name (checkout with `ref: head_ref`)
+                if let Ok(sha) = self.resolve_ref(&repo, &pr_head) {
+                    return Ok(sha);
+                }
+                // b) Default actions/checkout on a pull request: HEAD is the
+                //    detached merge commit and no local branch exists (never
+                //    for forks). Use the head commit named by the event.
+                if let Some(sha) = self.pr_head_sha_from_event(&repo) {
+                    return Ok(sha);
+                }
+                // c) Otherwise the checked-out commit itself
+                return self.resolve_ref(&repo, "HEAD");
             }
         }
 
         // 4. Default: Use HEAD
         self.resolve_ref(&repo, "HEAD")
+    }
+
+    /// Head commit of the pull request from the event payload
+    /// (`pull_request.head.sha`), if it is present in the local repository
+    fn pr_head_sha_from_event(&self, repo: &git2::Repository) -> Option<String> {
+        let event_path = std::env::var("GITHUB_EVENT_PATH").ok()?;
+        let content = std::fs::read_to_string(event_path).ok()?;
+        let event: serde_json::Value = serde_json::from_str(&content).ok()?;
+        let sha = event
+            .get("pull_request")?
+            .get("head")?
+            .get("sha")?
+            .as_str()?;
+        self.validate_sha(repo, sha).ok()
     }
 
     /// Resolve the base SHA based on config and environment
@@ -561,6 +586,80 @@ mod tests {
         let config = InputConfig::default();
         let sha = resolver.resolve_current_sha(&config).unwrap();
         assert_eq!(sha.len(), 40); // SHA is 40 hex characters
+    }
+
+    fn git(repo_path: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed", args);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Regression: a default `actions/checkout` on a pull request leaves HEAD
+    /// on a detached merge commit with no local branch named GITHUB_HEAD_REF.
+    /// Head resolution used to fail with "Failed to resolve reference".
+    #[test]
+    fn test_pr_head_without_local_branch_uses_event_head_sha() {
+        let _env = EnvSandbox::new();
+        let (dir, repo_path) = create_test_repo();
+
+        // PR head commit, then a detached "merge" commit on top of it
+        fs::write(repo_path.join("pr.txt"), "pr").unwrap();
+        git(&repo_path, &["add", "."]);
+        git(&repo_path, &["commit", "-m", "PR commit"]);
+        let pr_head = git(&repo_path, &["rev-parse", "HEAD"]);
+        git(&repo_path, &["checkout", "--detach"]);
+        git(&repo_path, &["commit", "--allow-empty", "-m", "merge"]);
+        let merge_sha = git(&repo_path, &["rev-parse", "HEAD"]);
+
+        let resolver = ShaResolver::new(&repo_path);
+        let config = InputConfig::default();
+        std::env::set_var("GITHUB_HEAD_REF", "feature/not-checked-out");
+
+        // No event payload: falls back to the checked-out commit
+        assert_eq!(resolver.resolve_current_sha(&config).unwrap(), merge_sha);
+
+        // Event payload names the PR head: that commit is used
+        let event_path = dir.path().join("event.json");
+        fs::write(
+            &event_path,
+            format!(r#"{{"pull_request":{{"head":{{"sha":"{pr_head}"}}}}}}"#),
+        )
+        .unwrap();
+        std::env::set_var("GITHUB_EVENT_PATH", &event_path);
+        assert_eq!(resolver.resolve_current_sha(&config).unwrap(), pr_head);
+
+        // A head SHA that is not in the clone is ignored, not an error
+        fs::write(
+            &event_path,
+            r#"{"pull_request":{"head":{"sha":"1111111111111111111111111111111111111111"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolver.resolve_current_sha(&config).unwrap(), merge_sha);
+    }
+
+    /// Existing behavior is retained: a local branch named GITHUB_HEAD_REF wins
+    #[test]
+    fn test_pr_head_prefers_local_branch() {
+        let _env = EnvSandbox::new();
+        let (_dir, repo_path) = create_test_repo();
+        git(&repo_path, &["branch", "feature/x"]);
+        let branch_sha = git(&repo_path, &["rev-parse", "feature/x"]);
+        fs::write(repo_path.join("later.txt"), "later").unwrap();
+        git(&repo_path, &["add", "."]);
+        git(&repo_path, &["commit", "-m", "later"]);
+
+        let resolver = ShaResolver::new(&repo_path);
+        std::env::set_var("GITHUB_HEAD_REF", "feature/x");
+        assert_eq!(
+            resolver
+                .resolve_current_sha(&InputConfig::default())
+                .unwrap(),
+            branch_sha
+        );
     }
 
     #[test]
