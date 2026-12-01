@@ -1,10 +1,24 @@
 name: Benchmark
 
+# The suite takes ~15 minutes, so it only runs when benchmarked code, its
+# dependencies or this workflow change.
 on:
   pull_request:
     branches: [main]
+    paths:
+      - 'crates/lechange-core/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/benchmark.yml'
   push:
     branches: [main]
+    paths:
+      - 'crates/lechange-core/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/benchmark.yml'
   workflow_dispatch:
 
 permissions:
