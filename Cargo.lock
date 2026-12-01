@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "le-change"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "assert_matches",
  "criterion",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "lechange-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "le-change",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "lechange-python"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "le-change",
  "once_cell",
