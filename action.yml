@@ -114,78 +114,119 @@ outputs:
 runs:
   using: 'composite'
   steps:
-    - name: Detect changes
-      id: detect
+    # Download + verify runs WITHOUT the token in its environment, and never
+    # interpolates inputs into the script body (no shell injection surface).
+    - name: Install lechange
+      id: install
       shell: bash
+      env:
+        INSTALL_INPUT_VERSION: ${{ inputs.version }}
+        INSTALL_ACTION_REF: ${{ github.action_ref }}
+        INSTALL_ACTION_REPO: ${{ github.action_repository }}
+        INSTALL_RUNNER_OS: ${{ runner.os }}
+        INSTALL_RUNNER_ARCH: ${{ runner.arch }}
       run: |
+        set -euo pipefail
+
         # Resolve platform → release asset name
-        case "${{ runner.os }}-${{ runner.arch }}" in
+        case "${INSTALL_RUNNER_OS}-${INSTALL_RUNNER_ARCH}" in
           Linux-X64)    ASSET="lechange-x86_64-unknown-linux-musl" ;;
           Linux-ARM64)  ASSET="lechange-aarch64-unknown-linux-musl" ;;
           macOS-ARM64)  ASSET="lechange-aarch64-apple-darwin" ;;
           Windows-X64)  ASSET="lechange-x86_64-pc-windows-msvc.exe" ;;
-          *) echo "::error::Unsupported platform: ${{ runner.os }}-${{ runner.arch }}" && exit 1 ;;
+          *) echo "::error::Unsupported platform: ${INSTALL_RUNNER_OS}-${INSTALL_RUNNER_ARCH}"; exit 1 ;;
         esac
 
         # Windows binary extension
         EXT=""
-        if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
+        if [ "${INSTALL_RUNNER_OS}" = "Windows" ]; then EXT=".exe"; fi
 
-        REPO="${{ github.action_repository }}"
-        REPO="${REPO:-lituus-io/le-change}"
+        REPO="${INSTALL_ACTION_REPO:-lituus-io/le-change}"
+        if ! [[ "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::Unexpected action repository: ${REPO}"
+          exit 1
+        fi
 
-        # Resolve version: explicit input > tag ref > latest release
-        INPUT_VERSION="${{ inputs.version }}"
-        ACTION_REF="${{ github.action_ref }}"
+        CURL=(curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --max-time 120)
 
-        if [ -n "${INPUT_VERSION}" ]; then
-          VERSION="${INPUT_VERSION}"
-        elif [[ "${ACTION_REF}" =~ ^v[0-9] ]]; then
-          VERSION="${ACTION_REF}"
+        # Resolve version: explicit input > release tag ref > latest release
+        if [ -n "${INSTALL_INPUT_VERSION}" ]; then
+          VERSION="${INSTALL_INPUT_VERSION}"
+        elif [[ "${INSTALL_ACTION_REF}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+          VERSION="${INSTALL_ACTION_REF}"
         else
-          VERSION=$(curl -fsSL --retry 3 --retry-delay 2 \
-            "https://api.github.com/repos/${REPO}/releases/latest" \
-            2>/dev/null | grep -o '"tag_name":\s*"[^"]*"' | head -1 | cut -d'"' -f4)
+          # The releases/latest redirect needs no API quota; fall back to the API.
+          LATEST_URL=$("${CURL[@]}" -I -o /dev/null -w '%{url_effective}' \
+            "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)
+          VERSION="${LATEST_URL##*/releases/tag/}"
+          if [ -z "${LATEST_URL}" ] || [ "${VERSION}" = "${LATEST_URL}" ]; then
+            VERSION=$("${CURL[@]}" "https://api.github.com/repos/${REPO}/releases/latest" \
+              2>/dev/null | grep -o '"tag_name":\s*"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+          fi
           if [ -z "${VERSION}" ]; then
-            echo "::error::Could not resolve release version. Set 'version' input or pin to a release tag (e.g. @v0.1.1)."
+            echo "::error::Could not resolve release version. Set 'version' input or pin to a release tag (e.g. @v0.3.3)."
             exit 1
           fi
           echo "Resolved to latest release ${VERSION}"
         fi
 
-        BINARY="/tmp/lechange-${VERSION}${EXT}"
+        # The version becomes part of a URL and a file path: allow tag characters only
+        if ! [[ "${VERSION}" =~ ^v[0-9][0-9A-Za-z._+-]*$ ]] || [[ "${VERSION}" == *..* ]]; then
+          echo "::error::Invalid version '${VERSION}' (expected a release tag such as v0.3.3)"
+          exit 1
+        fi
 
-        # Download, verify, and install atomically
+        # Per-job private directory (not a shared, predictable /tmp path)
+        INSTALL_DIR="${RUNNER_TEMP:-}"
+        if [ -z "${INSTALL_DIR}" ]; then INSTALL_DIR="$(mktemp -d)"; fi
+        if command -v cygpath &>/dev/null; then INSTALL_DIR="$(cygpath -u "${INSTALL_DIR}")"; fi
+        INSTALL_DIR="${INSTALL_DIR}/lechange-bin"
+        mkdir -p "${INSTALL_DIR}"
+        BINARY="${INSTALL_DIR}/lechange-${VERSION}${EXT}"
+
+        # Download, verify, and install atomically (reused within the same job)
         if [ ! -x "${BINARY}" ]; then
-          TMPBIN=$(mktemp)
+          TMPBIN="$(mktemp "${INSTALL_DIR}/download.XXXXXX")"
+          trap 'rm -f "${TMPBIN}"' EXIT
           RELEASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-          curl -fsSL --retry 3 --retry-delay 2 "${RELEASE_URL}/${ASSET}" -o "${TMPBIN}"
+          "${CURL[@]}" "${RELEASE_URL}/${ASSET}" -o "${TMPBIN}"
 
-          # Checksum verification
-          CHECKSUMS=$(curl -fsSL --retry 3 --retry-delay 2 "${RELEASE_URL}/checksums.sha256" 2>/dev/null || true)
-          if [ -n "${CHECKSUMS}" ]; then
-            EXPECTED=$(echo "${CHECKSUMS}" | grep "${ASSET}" | awk '{print $1}')
-            if [ -n "${EXPECTED}" ]; then
-              if command -v sha256sum &>/dev/null; then
-                ACTUAL=$(sha256sum "${TMPBIN}" | awk '{print $1}')
-              else
-                ACTUAL=$(shasum -a 256 "${TMPBIN}" | awk '{print $1}')
-              fi
-              if [ "${ACTUAL}" != "${EXPECTED}" ]; then
-                echo "::error::Checksum mismatch for ${ASSET}"
-                rm -f "${TMPBIN}"
-                exit 1
-              fi
-            fi
+          # Checksum verification is mandatory: an unverifiable binary never runs
+          if ! CHECKSUMS=$("${CURL[@]}" "${RELEASE_URL}/checksums.sha256"); then
+            echo "::error::Could not download checksums.sha256 for ${VERSION}; refusing to run an unverified binary."
+            exit 1
+          fi
+          EXPECTED=$(printf '%s\n' "${CHECKSUMS}" | awk -v asset="${ASSET}" '{ name = $2; sub(/^\*/, "", name); if (name == asset) { print $1; exit } }')
+          if ! [[ "${EXPECTED}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::No SHA-256 checksum published for ${ASSET} in ${VERSION}; refusing to run an unverified binary."
+            exit 1
+          fi
+          if command -v sha256sum &>/dev/null; then
+            ACTUAL=$(sha256sum "${TMPBIN}" | awk '{print $1}')
+          else
+            ACTUAL=$(shasum -a 256 "${TMPBIN}" | awk '{print $1}')
+          fi
+          ACTUAL="${ACTUAL#\\}"
+          if [ "$(printf '%s' "${ACTUAL}" | tr 'A-F' 'a-f')" != "$(printf '%s' "${EXPECTED}" | tr 'A-F' 'a-f')" ]; then
+            echo "::error::Checksum mismatch for ${ASSET} (${VERSION})"
+            exit 1
           fi
 
           chmod +x "${TMPBIN}"
           mv "${TMPBIN}" "${BINARY}"
+          trap - EXIT
         fi
 
-        # Run detection
-        "${BINARY}" detect
+        echo "binary=${BINARY}" >> "${GITHUB_OUTPUT}"
+
+    # Only this step sees the token.
+    - name: Detect changes
+      id: detect
+      shell: bash
+      run: |
+        "${LECHANGE_BINARY_PATH}" detect
       env:
+        LECHANGE_BINARY_PATH: ${{ steps.install.outputs.binary }}
         GITHUB_TOKEN: ${{ inputs.token }}
         LECHANGE_FILES: ${{ inputs.files }}
         LECHANGE_FILES_IGNORE: ${{ inputs.files_ignore }}

@@ -1,11 +1,33 @@
 name: Benchmark
 
+# The suite takes ~15 minutes, so it only runs when benchmarked code, its
+# dependencies or this workflow change.
 on:
   pull_request:
     branches: [main]
+    paths:
+      - 'crates/lechange-core/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/benchmark.yml'
   push:
     branches: [main]
+    paths:
+      - 'crates/lechange-core/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/benchmark.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Superseded runs on the same ref are cancelled to save runner minutes
+concurrency:
+  group: benchmark-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,7 +52,7 @@ jobs:
           key: ubuntu-cargo-bench-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Run benchmarks
-        run: cargo bench -p le-change --no-fail-fast --locked
+        run: cargo bench -p le-change --benches --no-fail-fast --locked
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4

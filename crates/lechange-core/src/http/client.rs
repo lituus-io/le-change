@@ -2,8 +2,12 @@
 //! GitHub REST API client for pull request file fetching
 
 use crate::error::{Error, Result};
+use crate::http::{
+    build_http_client, normalize_base_url, resolve_endpoint, validate_ref, validate_repo_segment,
+    Auth,
+};
 use crate::interner::StringInterner;
-use crate::types::{ChangeType, ChangedFile, DiffResult};
+use crate::types::{ChangeType, ChangedFile, DiffResult, InputConfig};
 use serde::Deserialize;
 
 /// GitHub API response for a changed file
@@ -31,14 +35,14 @@ struct GitHubCompareResponse {
 pub struct GitHubApiClient {
     client: reqwest::Client,
     base_url: String,
-    token: Option<String>,
+    auth: Auth,
 }
 
 impl std::fmt::Debug for GitHubApiClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GitHubApiClient")
             .field("base_url", &self.base_url)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token", &self.auth.has_token().then_some("<redacted>"))
             .finish_non_exhaustive()
     }
 }
@@ -46,25 +50,26 @@ impl std::fmt::Debug for GitHubApiClient {
 impl GitHubApiClient {
     /// Create a new GitHub API client
     pub fn new(base_url: String, token: Option<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent("lechange/0.1.0")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let base_url = normalize_base_url(base_url);
+        let auth = Auth::new(&base_url, token.as_deref());
 
         Self {
-            client,
+            client: build_http_client(),
             base_url,
-            token,
+            auth,
         }
     }
 
-    /// Create from environment variables
+    /// Create from environment variables (`GITHUB_API_URL`, `GITHUB_TOKEN`)
     pub fn from_env() -> Result<Self> {
-        let base_url = std::env::var("GITHUB_API_URL")
-            .unwrap_or_else(|_| "https://api.github.com".to_string());
+        let (base_url, token) = resolve_endpoint(None);
+        Ok(Self::new(base_url, token))
+    }
 
-        let token = std::env::var("GITHUB_TOKEN").ok();
-
+    /// Create from explicit configuration, falling back to the environment
+    /// for any value the configuration leaves unset
+    pub fn from_config(config: &InputConfig<'_>) -> Result<Self> {
+        let (base_url, token) = resolve_endpoint(Some(config));
         Ok(Self::new(base_url, token))
     }
 
@@ -76,6 +81,8 @@ impl GitHubApiClient {
         pr_number: u32,
         interner: &StringInterner,
     ) -> Result<DiffResult> {
+        validate_repo_segment(owner)?;
+        validate_repo_segment(repo)?;
         let url = format!(
             "{}/repos/{}/{}/pulls/{}/files",
             self.base_url, owner, repo, pr_number
@@ -86,15 +93,11 @@ impl GitHubApiClient {
 
         // Paginate through all results (GitHub returns max 100 per page)
         loop {
-            let mut request = self
-                .client
-                .get(&url)
-                .query(&[("page", page.to_string()), ("per_page", "100".to_string())]);
-
-            // Add authorization header if token is present
-            if let Some(ref token) = self.token {
-                request = request.header("Authorization", format!("Bearer {}", token));
-            }
+            let request = self.auth.apply(
+                self.client
+                    .get(&url)
+                    .query(&[("page", page.to_string()), ("per_page", "100".to_string())]),
+            )?;
 
             let response = request
                 .send()
@@ -172,6 +175,10 @@ impl GitHubApiClient {
         head: &str,
         interner: &StringInterner,
     ) -> Result<DiffResult> {
+        validate_repo_segment(owner)?;
+        validate_repo_segment(repo)?;
+        validate_ref(base)?;
+        validate_ref(head)?;
         let url = format!(
             "{}/repos/{}/{}/compare/{}...{}",
             self.base_url, owner, repo, base, head
@@ -181,14 +188,11 @@ impl GitHubApiClient {
         let mut page = 1;
 
         loop {
-            let mut request = self
-                .client
-                .get(&url)
-                .query(&[("page", page.to_string()), ("per_page", "100".to_string())]);
-
-            if let Some(ref token) = self.token {
-                request = request.header("Authorization", format!("Bearer {}", token));
-            }
+            let request = self.auth.apply(
+                self.client
+                    .get(&url)
+                    .query(&[("page", page.to_string()), ("per_page", "100".to_string())]),
+            )?;
 
             let response = request
                 .send()
@@ -307,7 +311,7 @@ mod tests {
     fn test_github_client_creation() {
         let client = GitHubApiClient::new("https://api.github.com".to_string(), None);
         assert_eq!(client.base_url, "https://api.github.com");
-        assert!(client.token.is_none());
+        assert!(!client.auth.has_token());
     }
 
     #[test]
@@ -316,7 +320,7 @@ mod tests {
             "https://api.github.com".to_string(),
             Some("test_token".to_string()),
         );
-        assert_eq!(client.token, Some("test_token".to_string()));
+        assert!(matches!(client.auth, Auth::Bearer(_)));
     }
 
     #[test]

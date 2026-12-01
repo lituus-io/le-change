@@ -1,6 +1,6 @@
 [package]
 name = "le-change"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 authors = ["terekete <spicyzhug@gmail.com>"]
 description = "Ultra-fast Git change detection library with zero-cost abstractions"
@@ -12,6 +12,7 @@ categories = ["development-tools", "filesystem"]
 [lib]
 name = "lechange_core"
 path = "src/lib.rs"
+bench = false  # benchmarks live in benches/ (criterion)
 
 [dependencies]
 # Git operations - zero-copy bindings
@@ -42,7 +43,7 @@ serde_json = "1.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # Date/time parsing for workflow timestamps
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+time = { version = "0.3", default-features = false, features = ["std", "parsing"] }
 serde_norway = "0.9.42"
 
 
@@ -63,3 +64,17 @@ assert_matches = "1.5"
 [features]
 default = ["git2/vendored-libgit2"]
 vendored = ["git2/vendored-libgit2"]
+
+# Criterion provides its own main(): without `harness = false` the default
+# libtest harness wraps these targets and `cargo bench` measures nothing.
+[[bench]]
+name = "pattern_benchmark"
+harness = false
+
+[[bench]]
+name = "interner_benchmark"
+harness = false
+
+[[bench]]
+name = "integration_benchmark"
+harness = false

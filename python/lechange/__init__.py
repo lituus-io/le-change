@@ -30,7 +30,16 @@ from lechange._lechange import (
     ShallowCloneError,
 )
 
-__version__ = "0.1.0"
+# Single source of truth: the installed distribution's version (pyproject.toml)
+try:
+    from importlib.metadata import PackageNotFoundError, version as _dist_version
+
+    try:
+        __version__ = _dist_version("lechange")
+    except PackageNotFoundError:  # running from a source checkout
+        __version__ = "0.3.3"
+except ImportError:  # pragma: no cover
+    __version__ = "0.3.3"
 __author__ = "terekete"
 __email__ = "spicyzhug@gmail.com"
 __license__ = "AGPL-3.0-or-later"

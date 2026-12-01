@@ -836,7 +836,7 @@ impl<'a> FileProcessor<'a> {
             .strip_prefix("refs/heads/")
             .unwrap_or(&current_branch);
 
-        let api_client = WorkflowApiClient::from_env()?;
+        let api_client = WorkflowApiClient::from_config(self.config)?;
         let tracker = WorkflowTracker::new(api_client, self.config, self.interner, yaml_groups);
 
         let result = tracker.check_workflows(branch, current_files).await?;
@@ -852,7 +852,7 @@ impl<'a> FileProcessor<'a> {
         if self.config.files_ancestor_lookup_depth > 0 {
             eprintln!("Warning: files_ancestor_lookup_depth not available in REST API mode");
         }
-        let client = GitHubApiClient::from_env()?;
+        let client = GitHubApiClient::from_config(self.config)?;
 
         let diff = match GitHubApiClient::extract_pr_info_from_env() {
             Ok((owner, repo, pr_number)) => {

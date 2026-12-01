@@ -2,8 +2,14 @@
 //! GitHub Actions Workflow API client
 
 use crate::error::{Error, Result};
+use crate::http::{
+    build_http_client, normalize_base_url, resolve_endpoint, validate_ref, validate_repo_segment,
+    Auth,
+};
 use crate::interner::StringInterner;
-use crate::types::{InternedString, WorkflowConclusion, WorkflowJob, WorkflowRun, WorkflowStatus};
+use crate::types::{
+    InputConfig, InternedString, WorkflowConclusion, WorkflowJob, WorkflowRun, WorkflowStatus,
+};
 use serde::Deserialize;
 
 /// GitHub API response for workflow runs list
@@ -77,14 +83,14 @@ fn parse_conclusion(s: &str) -> WorkflowConclusion {
 pub struct WorkflowApiClient {
     client: reqwest::Client,
     base_url: String,
-    token: Option<String>,
+    auth: Auth,
 }
 
 impl std::fmt::Debug for WorkflowApiClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkflowApiClient")
             .field("base_url", &self.base_url)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token", &self.auth.has_token().then_some("<redacted>"))
             .finish_non_exhaustive()
     }
 }
@@ -92,27 +98,34 @@ impl std::fmt::Debug for WorkflowApiClient {
 impl WorkflowApiClient {
     /// Create new workflow API client
     pub fn new(base_url: String, token: Option<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent("lechange/0.1.0")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let base_url = normalize_base_url(base_url);
+        let auth = Auth::new(&base_url, token.as_deref());
 
         Self {
-            client,
+            client: build_http_client(),
             base_url,
-            token,
+            auth,
         }
     }
 
-    /// Create from environment variables
+    /// Create from environment variables (`GITHUB_API_URL`, `GITHUB_TOKEN`)
     pub fn from_env() -> Result<Self> {
-        let base_url = std::env::var("GITHUB_API_URL")
-            .unwrap_or_else(|_| "https://api.github.com".to_string());
-
-        let token = std::env::var("GITHUB_TOKEN").ok();
-
+        let (base_url, token) = resolve_endpoint(None);
         Ok(Self::new(base_url, token))
+    }
+
+    /// Create from explicit configuration, falling back to the environment
+    /// for any value the configuration leaves unset
+    pub fn from_config(config: &InputConfig<'_>) -> Result<Self> {
+        let (base_url, token) = resolve_endpoint(Some(config));
+        Ok(Self::new(base_url, token))
+    }
+
+    /// Build `{base}/repos/{owner}/{repo}` after validating the path segments
+    fn repo_url(&self, owner: &str, repo: &str) -> Result<String> {
+        validate_repo_segment(owner)?;
+        validate_repo_segment(repo)?;
+        Ok(format!("{}/repos/{}/{}", self.base_url, owner, repo))
     }
 
     /// List workflow runs for a branch with filtering
@@ -130,7 +143,7 @@ impl WorkflowApiClient {
         page: u32,
         interner: &StringInterner,
     ) -> Result<Vec<WorkflowRun>> {
-        let url = format!("{}/repos/{}/{}/actions/runs", self.base_url, owner, repo);
+        let url = format!("{}/actions/runs", self.repo_url(owner, repo)?);
 
         let mut request = self.client.get(&url).query(&[
             ("per_page", per_page.to_string().as_str()),
@@ -146,9 +159,7 @@ impl WorkflowApiClient {
             request = request.query(&[("status", status_filter)]);
         }
 
-        if let Some(ref token) = self.token {
-            request = request.header("Authorization", format!("Bearer {}", token));
-        }
+        let request = self.auth.apply(request)?;
 
         let response = request
             .send()
@@ -199,20 +210,18 @@ impl WorkflowApiClient {
         sha: &str,
         interner: &StringInterner,
     ) -> Result<Vec<InternedString>> {
-        let url = format!("{}/repos/{}/{}/commits/{}", self.base_url, owner, repo, sha);
+        validate_ref(sha)?;
+        let url = format!("{}/commits/{}", self.repo_url(owner, repo)?, sha);
 
         let mut all_files = Vec::new();
         let mut page = 1;
 
         loop {
-            let mut request = self
-                .client
-                .get(&url)
-                .query(&[("per_page", "100"), ("page", &page.to_string())]);
-
-            if let Some(ref token) = self.token {
-                request = request.header("Authorization", format!("Bearer {}", token));
-            }
+            let request = self.auth.apply(
+                self.client
+                    .get(&url)
+                    .query(&[("per_page", "100"), ("page", &page.to_string())]),
+            )?;
 
             let response = request
                 .send()
@@ -271,16 +280,9 @@ impl WorkflowApiClient {
         run_id: u64,
         interner: &StringInterner,
     ) -> Result<WorkflowRun> {
-        let url = format!(
-            "{}/repos/{}/{}/actions/runs/{}",
-            self.base_url, owner, repo, run_id
-        );
+        let url = format!("{}/actions/runs/{}", self.repo_url(owner, repo)?, run_id);
 
-        let mut request = self.client.get(&url);
-
-        if let Some(ref token) = self.token {
-            request = request.header("Authorization", format!("Bearer {}", token));
-        }
+        let request = self.auth.apply(self.client.get(&url))?;
 
         let response = request
             .send()
@@ -351,15 +353,14 @@ impl WorkflowApiClient {
         interner: &StringInterner,
     ) -> Result<Vec<WorkflowJob>> {
         let url = format!(
-            "{}/repos/{}/{}/actions/runs/{}/jobs",
-            self.base_url, owner, repo, run_id
+            "{}/actions/runs/{}/jobs",
+            self.repo_url(owner, repo)?,
+            run_id
         );
 
-        let mut request = self.client.get(&url).query(&[("per_page", "100")]);
-
-        if let Some(ref token) = self.token {
-            request = request.header("Authorization", format!("Bearer {}", token));
-        }
+        let request = self
+            .auth
+            .apply(self.client.get(&url).query(&[("per_page", "100")]))?;
 
         let response = request
             .send()
@@ -397,15 +398,13 @@ impl WorkflowApiClient {
         let started_at = job
             .started_at
             .as_ref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.timestamp())
+            .and_then(|s| parse_rfc3339_epoch(s))
             .unwrap_or(0);
 
         let completed_at = job
             .completed_at
             .as_ref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.timestamp())
+            .and_then(|s| parse_rfc3339_epoch(s))
             .unwrap_or(0);
 
         WorkflowJob {
@@ -429,9 +428,7 @@ impl WorkflowApiClient {
         let conclusion = run.conclusion.as_ref().map(|c| parse_conclusion(c));
 
         // Parse ISO 8601 timestamp to Unix epoch
-        let created_at = chrono::DateTime::parse_from_rfc3339(&run.created_at)
-            .map(|dt| dt.timestamp())
-            .unwrap_or(0);
+        let created_at = parse_rfc3339_epoch(&run.created_at).unwrap_or(0);
 
         WorkflowRun {
             id: run.id,
@@ -445,6 +442,13 @@ impl WorkflowApiClient {
     }
 }
 
+/// Parse an RFC 3339 timestamp (as emitted by the GitHub API) to Unix epoch seconds
+fn parse_rfc3339_epoch(s: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|dt| dt.unix_timestamp())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,7 +457,7 @@ mod tests {
     fn test_workflow_api_client_creation() {
         let client = WorkflowApiClient::new("https://api.github.com".to_string(), None);
         assert_eq!(client.base_url, "https://api.github.com");
-        assert!(client.token.is_none());
+        assert!(!client.auth.has_token());
     }
 
     #[test]
@@ -462,7 +466,7 @@ mod tests {
             "https://api.github.com".to_string(),
             Some("test_token".to_string()),
         );
-        assert_eq!(client.token, Some("test_token".to_string()));
+        assert!(matches!(client.auth, Auth::Bearer(_)));
     }
 
     #[test]
@@ -622,5 +626,93 @@ mod tests {
         let debug_output = format!("{:?}", client);
         assert!(!debug_output.contains("<redacted>"));
         assert!(debug_output.contains("token: None"));
+    }
+
+    /// Serve exactly one HTTP response on loopback and return the raw request
+    fn serve_once(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request).to_lowercase()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Regression: a token/API URL supplied through `InputConfig` must be
+    /// the one used on the wire (it used to be ignored in favour of the env).
+    #[tokio::test]
+    async fn test_from_config_sends_configured_token_to_configured_url() {
+        let (base_url, server) = serve_once(r#"{"workflow_runs":[]}"#);
+        let config = InputConfig {
+            api_url: Some(std::borrow::Cow::Owned(base_url)),
+            token: Some(std::borrow::Cow::Borrowed("cfg_token_123")),
+            ..Default::default()
+        };
+        let client = WorkflowApiClient::from_config(&config).unwrap();
+        let interner = StringInterner::new();
+
+        let runs = client
+            .list_workflow_runs("owner", "repo", "main", None, 10, 1, &interner)
+            .await
+            .unwrap();
+        assert!(runs.is_empty());
+
+        let request = server.join().unwrap();
+        assert!(request.starts_with("get /repos/owner/repo/actions/runs?"));
+        assert!(request.contains("authorization: bearer cfg_token_123\r\n"));
+        assert!(request.contains(concat!("user-agent: lechange/", env!("CARGO_PKG_VERSION"))));
+    }
+
+    /// Security regression: the token is never put on the wire for plain HTTP
+    #[tokio::test]
+    async fn test_token_never_sent_over_plain_http() {
+        let client = WorkflowApiClient::new(
+            "http://ghes.invalid/api/v3".to_string(),
+            Some("ghp_MustNotLeak".to_string()),
+        );
+        let interner = StringInterner::new();
+        let err = client
+            .get_workflow_run("owner", "repo", 1, &interner)
+            .await
+            .unwrap_err();
+        let msg = format!("{err} {err:?}");
+        assert!(msg.contains("non-HTTPS"), "unexpected error: {msg}");
+        assert!(!msg.contains("ghp_MustNotLeak"));
+    }
+
+    /// Security regression: hostile path segments cannot retarget a request
+    #[tokio::test]
+    async fn test_rejects_hostile_path_segments() {
+        let client = WorkflowApiClient::new("https://api.github.com".to_string(), None);
+        let interner = StringInterner::new();
+        assert!(client
+            .get_workflow_run("owner/../..", "repo", 1, &interner)
+            .await
+            .is_err());
+        assert!(client
+            .get_workflow_run("owner", "repo?x=1", 1, &interner)
+            .await
+            .is_err());
+        assert!(client
+            .get_commit_files("owner", "repo", "abc/../../user", &interner)
+            .await
+            .is_err());
     }
 }
